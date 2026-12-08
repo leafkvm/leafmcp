@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CARGO_TERM_COLOR: always
+  CONTROLLER_REF: master
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            asset: leafmcp-linux-amd64
+            use_zig: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            asset: leafmcp-linux-aarch64
+            use_zig: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            asset: leafmcp-macos-amd64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset: leafmcp-macos-aarch64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            asset: leafmcp-win-amd64.exe
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            asset: leafmcp-win-aarch64.exe
+            msvc_arch: amd64_arm64
+    defaults:
+      run:
+        working-directory: leafmcp
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: leafmcp
+
+      - uses: actions/checkout@v4
+        with:
+          repository: leafkvm/controller
+          ref: ${{ env.CONTROLLER_REF }}
+          path: controller
+
+      - name: Bump Cargo.toml version from tag
+        shell: bash
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          python3 - "$VERSION" <<'PY'
+          import re, sys
+          v = sys.argv[1]
+          with open("Cargo.toml") as f:
+              s = f.read()
+          s = re.sub(r'^version\s*=\s*"[^"]*"', f'version = "{v}"', s, count=1, flags=re.M)
+          with open("Cargo.toml", "w") as f:
+              f.write(s)
+          print(f"Set workspace version to {v}")
+          PY
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: leafmcp
+          key: ${{ matrix.target }}
+
+      # zig provides a self-contained C cross-toolchain (incl. musl libc) for
+      # both musl targets, for the C in ring (TLS). The result is static.
+      - name: Setup zig
+        if: matrix.use_zig
+        uses: mlugg/setup-zig@v1
+        with:
+          version: 0.13.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zig
+        run: cargo install --locked cargo-zigbuild
+
+      # ring's build invokes cc, which needs the x64-host/arm64-target MSVC
+      # environment for Windows on Arm.
+      - name: Setup MSVC arm64 environment
+        if: matrix.msvc_arch
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Build (zigbuild)
+        if: matrix.use_zig
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }} -p leafmcp
+
+      - name: Build (native)
+        if: '!matrix.use_zig'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p leafmcp
+
+      - name: Rename binary
+        id: pkg
+        shell: bash
+        run: |
+          mkdir -p dist
+          ASSET="dist/${{ matrix.asset }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/leafmcp.exe" "$ASSET"
+          else
+            cp "target/${{ matrix.target }}/release/leafmcp" "$ASSET"
+          fi
+          echo "asset=leafmcp/$ASSET" >> $GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ steps.pkg.outputs.asset }}
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

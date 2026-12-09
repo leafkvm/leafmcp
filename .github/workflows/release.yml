@@ -85,6 +85,12 @@ jobs:
           workspaces: leafmcp
           key: ${{ matrix.target }}
 
+      # Cargo.lock records the workspace version; without this the --locked
+      # builds below refuse the bumped Cargo.toml. Only workspace entries
+      # change (plus whatever the controller checkout adds).
+      - name: Sync Cargo.lock with the tag version
+        run: cargo update --workspace
+
       # zig provides a self-contained C cross-toolchain (incl. musl libc) for
       # both musl targets, for the C in ring (TLS). The result is static.
       - name: Setup zig

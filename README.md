@@ -59,7 +59,7 @@ The agent is told which groups it has. The device also checks every request agai
 
 ## Build
 
-Needs [protoc](https://protobuf.dev/installation/) and the [controller](https://github.com/leafkvm/controller) repository checked out next to this one:
+Needs [protoc](https://protobuf.dev/installation/):
 
 ```sh
 cargo build --release

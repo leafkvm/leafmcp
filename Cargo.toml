@@ -16,7 +16,7 @@ leafmcp-server = { path = "crates/leafmcp-server" }
 
 # Generated protocol types (prost) with ProtoJSON serde (pbjson). Needs
 # `protoc` on the build host; nothing else from the device SDK.
-leafkvm-common = { path = "../controller/crates/leafkvm-common", default-features = false, features = ["proto"] }
+leafkvm-common = { git = "https://github.com/leafkvm/controller", branch = "master", default-features = false, features = ["proto"] }
 prost = "0.14"
 
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

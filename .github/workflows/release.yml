@@ -7,7 +7,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CONTROLLER_REF: master
 
 permissions:
   contents: write
@@ -41,19 +40,8 @@ jobs:
             os: windows-latest
             asset: leafmcp-win-aarch64.exe
             msvc_arch: amd64_arm64
-    defaults:
-      run:
-        working-directory: leafmcp
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: leafmcp
-
-      - uses: actions/checkout@v4
-        with:
-          repository: leafkvm/controller
-          ref: ${{ env.CONTROLLER_REF }}
-          path: controller
 
       - name: Bump Cargo.toml version from tag
         shell: bash
@@ -82,12 +70,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: leafmcp
           key: ${{ matrix.target }}
 
       # Cargo.lock records the workspace version; without this the --locked
       # builds below refuse the bumped Cargo.toml. Only workspace entries
-      # change (plus whatever the controller checkout adds).
+      # change.
       - name: Sync Cargo.lock with the tag version
         run: cargo update --workspace
 
@@ -130,7 +117,7 @@ jobs:
           else
             cp "target/${{ matrix.target }}/release/leafmcp" "$ASSET"
           fi
-          echo "asset=leafmcp/$ASSET" >> $GITHUB_OUTPUT
+          echo "asset=$ASSET" >> $GITHUB_OUTPUT
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

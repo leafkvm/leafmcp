@@ -7,9 +7,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # leafkvm-common (generated protocol types) comes from the controller
-  # repo, checked out next to this one as the Cargo path dependency expects.
-  CONTROLLER_REF: master
 
 jobs:
   build:
@@ -19,19 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    defaults:
-      run:
-        working-directory: leafmcp
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: leafmcp
-
-      - uses: actions/checkout@v4
-        with:
-          repository: leafkvm/controller
-          ref: ${{ env.CONTROLLER_REF }}
-          path: controller
 
       - name: Install protoc
         uses: arduino/setup-protoc@v3
@@ -44,8 +30,6 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: leafmcp
 
       - name: cargo fmt
         if: runner.os == 'Linux'

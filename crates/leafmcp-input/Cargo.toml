@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 leafmcp-types.workspace = true
+
+[dev-dependencies]
+# The device's macro engine, to compile-check generated scripts.
+rhai = { version = "=1.27.0", features = ["only_i64", "no_float", "no_time", "no_custom_syntax"] }

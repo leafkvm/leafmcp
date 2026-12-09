@@ -82,6 +82,41 @@ pub struct MacroLimits {
     pub rhai_array_len: usize,
 }
 
+/// Groups of MCP tools; `serve --tools` picks the ones a session gets.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ToolGroup {
+    /// Operate the target computer: screen, keyboard, mouse, macros,
+    /// virtual media, Wake-on-LAN, USB reconnect.
+    Target,
+    /// The device's file store: read, download, upload, rename, delete,
+    /// create disk images.
+    Files,
+    /// Device settings: properties, wired and Wi-Fi network, time zones.
+    Settings,
+    /// The KVM device itself: reboot, firmware update, Tailscale,
+    /// RustDesk, its own screen.
+    Maintenance,
+    /// Root shell and raw protocol access on the device, factory reset,
+    /// passwords, TLS certificate, token and device-key operations.
+    Dangerous,
+    /// Every group.
+    All,
+}
+
+impl ToolGroup {
+    /// The name `--tools` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Files => "files",
+            Self::Settings => "settings",
+            Self::Maintenance => "maintenance",
+            Self::Dangerous => "dangerous",
+            Self::All => "all",
+        }
+    }
+}
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
     #[command(flatten)]
@@ -118,17 +153,24 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 120)]
     pub macro_timeout_secs: u64,
 
-    /// Expose device administration tools (set_property, reboot_kvm, raw_request).
-    #[arg(long, env = "LEAFMCP_ALLOW_ADMIN")]
-    pub allow_admin: bool,
-
-    /// Expose device_shell, which runs commands on the KVM device itself.
-    #[arg(long, env = "LEAFMCP_ALLOW_DEVICE_SHELL")]
-    pub allow_device_shell: bool,
+    /// Tool groups to expose, comma-separated. The device still checks
+    /// every request against the access token's tier.
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        default_value = "target",
+        env = "LEAFMCP_TOOLS"
+    )]
+    pub tools: Vec<ToolGroup>,
 
     /// Largest device_shell output kept, in bytes.
     #[arg(long, default_value_t = 256 * 1024)]
     pub shell_output_bytes: usize,
+
+    /// Largest file the `files` read action returns as text, in bytes.
+    #[arg(long, default_value_t = 256 * 1024)]
+    pub file_read_bytes: u64,
 
     /// Chunk size of file uploads, in bytes.
     #[arg(long, default_value_t = 4 * 1024 * 1024)]

@@ -8,7 +8,8 @@ use crate::address::DeviceAddress;
 use crate::tls::TlsSetup;
 
 /// The device's plain HTTP endpoints: the pre-login probe, token grants
-/// and the upload data plane. Everything else goes over the RPC socket.
+/// and the file upload and download data planes. Everything else goes
+/// over the RPC socket.
 #[derive(Debug, Clone)]
 pub struct DeviceHttp {
     pub address: DeviceAddress,
@@ -145,6 +146,34 @@ impl DeviceHttp {
             return Self::offset_header(&response);
         }
         Err(self.error(response).await)
+    }
+
+    /// `GET /api/file/download` of a file-store path, from byte `offset`
+    /// on. Resuming needs the ETag of the earlier response as `if_range`:
+    /// the device then answers 206 with the rest, or 200 with the whole
+    /// file when it changed since.
+    pub async fn download(
+        &self,
+        token: &str,
+        path: &str,
+        offset: u64,
+        if_range: Option<&str>,
+    ) -> Result<reqwest::Response> {
+        let mut url = reqwest::Url::parse(&format!("{}/api/file/download", self.address.origin))
+            .map_err(|e| Error::Other(format!("download URL: {e}")))?;
+        url.query_pairs_mut().append_pair("path", path);
+        let mut request = self.client.get(url).bearer_auth(token);
+        if let (true, Some(tag)) = (offset > 0, if_range) {
+            request = request
+                .header(reqwest::header::RANGE, format!("bytes={offset}-"))
+                .header(reqwest::header::IF_RANGE, tag);
+        }
+        let response = request.send().await.map_err(|e| self.unreachable(e))?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(self.error(response).await)
+        }
     }
 
     fn offset_header(response: &reqwest::Response) -> Result<u64> {

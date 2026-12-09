@@ -2,6 +2,7 @@
 //! leafmcp-client, and the rmcp server handler (stdio or streamable HTTP).
 
 mod actions;
+mod admin;
 mod catalog;
 mod handler;
 mod prompts;
@@ -50,27 +51,44 @@ pub enum ProgressSink {
     Silent,
     /// Logged to stderr, for the command line.
     Log,
+    /// MCP progress notifications, sent in order by [`ProgressSink::mcp`]'s
+    /// forwarder.
     Mcp {
-        peer: Peer<RoleServer>,
         token: ProgressToken,
+        updates: tokio::sync::mpsc::UnboundedSender<ProgressNotificationParam>,
     },
 }
 
 impl ProgressSink {
+    /// A sink whose notifications reach `peer` one after another. The
+    /// forwarder ends once every clone of the sink is dropped; await it to
+    /// make sure no progress trails the tool result.
+    pub fn mcp(
+        peer: Peer<RoleServer>,
+        token: ProgressToken,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (updates, mut queue) = tokio::sync::mpsc::unbounded_channel();
+        let forwarder = tokio::spawn(async move {
+            while let Some(param) = queue.recv().await {
+                if let Err(e) = peer.notify_progress(param).await {
+                    tracing::debug!("progress notification failed: {e}");
+                    break;
+                }
+            }
+        });
+        (Self::Mcp { token, updates }, forwarder)
+    }
+
     pub fn report(&self, current: u64, total: u64, message: &str) {
         match self {
             Self::Silent => {}
             Self::Log => tracing::info!("{message}: {current}/{total}"),
-            Self::Mcp { peer, token } => {
-                let peer = peer.clone();
-                let param = ProgressNotificationParam::new(token.clone(), current as f64)
-                    .with_total(total as f64)
-                    .with_message(message);
-                tokio::spawn(async move {
-                    if let Err(e) = peer.notify_progress(param).await {
-                        tracing::debug!("progress notification failed: {e}");
-                    }
-                });
+            Self::Mcp { token, updates } => {
+                let _ = updates.send(
+                    ProgressNotificationParam::new(token.clone(), current as f64)
+                        .with_total(total as f64)
+                        .with_message(message),
+                );
             }
         }
     }

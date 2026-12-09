@@ -113,7 +113,14 @@ impl ProgramCommand {
                     args.approval_timeout_secs
                 );
                 http.login_manual(&name, Duration::from_secs(args.approval_timeout_secs))
-                    .await?
+                    .await
+                    .map_err(|e| match e {
+                        leafmcp_types::Error::Timeout(_) => eyre!(
+                            "nobody approved the request on the device screen within {}s",
+                            args.approval_timeout_secs
+                        ),
+                        other => other.into(),
+                    })?
             }
             None if status.password_auth => {
                 return Err(eyre!(

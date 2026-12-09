@@ -39,6 +39,10 @@ pub struct TypingScript {
 }
 
 /// Typing text through the device's layout-aware `keyboard::type`.
+///
+/// The device's layout tables map "\n" to Enter but have no Tab entry, so
+/// tabs are pressed here as the Tab key between `keyboard::type` calls.
+/// "\r\n" and lone "\r" count as one newline.
 #[derive(Debug, Clone)]
 pub struct TextTyping {
     pub text: String,
@@ -48,66 +52,76 @@ pub struct TextTyping {
     pub tap_ms: u32,
 }
 
+/// A piece of the text: a chunk for `keyboard::type` (at most one Rhai
+/// string) or a Tab press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Piece {
+    Chunk(String),
+    Tab,
+}
+
 impl TextTyping {
     /// Macro sources that type the text in order. Usually one; long text
-    /// spills into more because of the macro source limit.
+    /// spills into more because of the macro source limit. Each macro
+    /// checks all of its text before typing any of it.
     pub fn scripts(&self, limits: &MacroLimits) -> Result<Vec<TypingScript>> {
         let header = self.header();
-        // `keyboard::type([` + `]);` plus a newline.
-        let frame = header.len() + "keyboard::type([]);\n".len();
+        // Room for the check, the statements and the array syntax.
+        let overhead = header.len() + 256;
         let mut scripts = Vec::new();
-        let mut batch: Vec<String> = Vec::new();
-        let mut batch_bytes = frame;
-        let mut batch_chars = 0u64;
-        for chunk in self.chunks(limits.rhai_string_bytes) {
-            let characters = chunk.chars().count() as u64;
-            let literal = RhaiString(chunk).to_string();
-            let cost = literal.len() + 2; // ", "
-            if literal.len() + frame > limits.macro_source_bytes {
+        let mut batch: Vec<Piece> = Vec::new();
+        let mut batch_bytes = overhead;
+        let mut texts = 0usize;
+        for piece in self.pieces(limits.rhai_string_bytes) {
+            let cost = match &piece {
+                // Literal in the array plus `texts[NNN], ` in a statement.
+                Piece::Chunk(chunk) => RhaiString(chunk.clone()).to_string().len() + 16,
+                Piece::Tab => 48,
+            };
+            if overhead + cost > limits.macro_source_bytes {
                 return Err(Error::InvalidArgument(
                     "text contains characters that cannot be fitted into a macro".to_owned(),
                 ));
             }
+            let is_chunk = matches!(piece, Piece::Chunk(_));
             if !batch.is_empty()
                 && (batch_bytes + cost > limits.macro_source_bytes
-                    || batch.len() >= limits.rhai_array_len)
+                    || (is_chunk && texts >= limits.rhai_array_len))
             {
-                scripts.push(TypingScript {
-                    source: Self::script(&header, &batch),
-                    characters: batch_chars,
-                });
+                scripts.push(self.script(&header, &batch));
                 batch.clear();
-                batch_bytes = frame;
-                batch_chars = 0;
+                batch_bytes = overhead;
+                texts = 0;
             }
             batch_bytes += cost;
-            batch_chars += characters;
-            batch.push(literal);
+            texts += usize::from(is_chunk);
+            batch.push(piece);
         }
         if !batch.is_empty() {
-            scripts.push(TypingScript {
-                source: Self::script(&header, &batch),
-                characters: batch_chars,
-            });
+            scripts.push(self.script(&header, &batch));
         }
         Ok(scripts)
     }
 
-    /// One macro that fails, before anything is typed, if any part of the
-    /// text cannot be typed in the target layout. Needed only when the text
-    /// spans several macros: each `keyboard::type` call checks its own text.
+    /// Macros that only run the checks, so a text spanning several macros
+    /// fails before the first one types anything.
     pub fn validation_scripts(&self, limits: &MacroLimits) -> Result<Vec<String>> {
         Ok(self
             .scripts(limits)?
             .into_iter()
             .map(|script| {
-                script.source.replace(
-                    "keyboard::type([",
-                    "let unsupported = keyboard::unsupported([",
-                ) + "if unsupported.len() > 0 { throw `cannot type ${unsupported} in this keyboard layout`; }\n"
+                let end = script
+                    .source
+                    .find(Self::CHECKED)
+                    .map(|at| at + Self::CHECKED.len())
+                    .unwrap_or(script.source.len());
+                script.source[..end].to_owned()
             })
             .collect())
     }
+
+    /// Marks the end of the check in a generated macro.
+    const CHECKED: &'static str = "// checked\n";
 
     fn header(&self) -> String {
         let mut header = format!(
@@ -124,25 +138,87 @@ impl TextTyping {
         header
     }
 
-    fn script(header: &str, literals: &[String]) -> String {
-        format!("{header}keyboard::type([{}]);\n", literals.join(", "))
+    fn script(&self, header: &str, pieces: &[Piece]) -> TypingScript {
+        let chunks: Vec<&String> = pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                Piece::Chunk(chunk) => Some(chunk),
+                Piece::Tab => None,
+            })
+            .collect();
+        let literals: Vec<String> = chunks
+            .iter()
+            .map(|chunk| RhaiString((*chunk).clone()).to_string())
+            .collect();
+        let mut source = format!(
+            "{header}let texts = [{}];\n\
+             let unsupported = keyboard::unsupported(texts);\n\
+             if unsupported.len() > 0 {{ throw `cannot type ${{unsupported}} with this keyboard layout`; }}\n\
+             {}",
+            literals.join(", "),
+            Self::CHECKED
+        );
+        if pieces.iter().all(|piece| matches!(piece, Piece::Chunk(_))) {
+            // One call: the device reports progress over the whole text.
+            source.push_str("keyboard::type(texts);\n");
+        } else {
+            let mut index = 0usize;
+            let mut run: Vec<String> = Vec::new();
+            for piece in pieces {
+                match piece {
+                    Piece::Chunk(_) => {
+                        run.push(format!("texts[{index}]"));
+                        index += 1;
+                    }
+                    Piece::Tab => {
+                        if !run.is_empty() {
+                            source.push_str(&format!("keyboard::type([{}]);\n", run.join(", ")));
+                            run.clear();
+                        }
+                        source.push_str(&format!(
+                            "keyboard::tap([Key::TAB]); wait_ms({});\n",
+                            self.delay_ms
+                        ));
+                    }
+                }
+            }
+            if !run.is_empty() {
+                source.push_str(&format!("keyboard::type([{}]);\n", run.join(", ")));
+            }
+        }
+        let characters = pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Chunk(chunk) => chunk.chars().count() as u64,
+                Piece::Tab => 1,
+            })
+            .sum();
+        TypingScript { source, characters }
     }
 
-    /// Splits the text into pieces of at most `max_bytes`, never inside a
-    /// character.
-    fn chunks(&self, max_bytes: usize) -> Vec<String> {
-        let mut chunks = Vec::new();
+    /// The normalized text as chunks of at most `max_bytes` (never split
+    /// inside a character) and Tab presses.
+    fn pieces(&self, max_bytes: usize) -> Vec<Piece> {
+        let text = self.text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut pieces = Vec::new();
         let mut current = String::new();
-        for c in self.text.chars() {
+        for c in text.chars() {
+            if c == '\t' {
+                if !current.is_empty() {
+                    pieces.push(Piece::Chunk(std::mem::take(&mut current)));
+                }
+                pieces.push(Piece::Tab);
+                continue;
+            }
             if current.len() + c.len_utf8() > max_bytes && !current.is_empty() {
-                chunks.push(std::mem::take(&mut current));
+                pieces.push(Piece::Chunk(std::mem::take(&mut current)));
             }
             current.push(c);
         }
         if !current.is_empty() {
-            chunks.push(current);
+            pieces.push(Piece::Chunk(current));
         }
-        chunks
+        pieces
     }
 }
 
@@ -176,7 +252,7 @@ impl KeyPresses {
                 RhaiString(layout.clone())
             ));
         }
-        script.push_str(&format!("for _ in 0..{} {{\n", self.repeat.max(1)));
+        script.push_str(&format!("for round in 0..{} {{\n", self.repeat.max(1)));
         for key in &self.keys {
             script.push_str(&format!(
                 "keyboard::shortcut({}); wait_ms({});\n",
@@ -233,6 +309,13 @@ pub struct MouseGesture {
     pub amount: u32,
     /// Intermediate points of a drag, so targets that track motion follow.
     pub drag_steps: u32,
+    /// The device has its relative (boot) mouse enabled. Its wheel takes a
+    /// whole scroll in one report. The absolute interface's high-resolution
+    /// wheel splits a notch into small reports; servers before the
+    /// keyboard::type release wrote them back to back and the host saw only
+    /// the last ones, so without the relative wheel the scroll goes notch
+    /// by notch, which every server delivers.
+    pub relative_wheel: bool,
 }
 
 impl MouseGesture {
@@ -283,8 +366,24 @@ impl MouseGesture {
                     ScrollDirection::Right => (notches, 0),
                     ScrollDirection::Left => (-notches, 0),
                 };
-                let mut script = at.map(move_to).unwrap_or_default();
-                script.push_str(&format!("mouse::scroll({dx}, {dy});\n"));
+                // The target scrolls whatever is under the pointer; give the
+                // move a moment to reach the host before the wheel report
+                // replaces it.
+                let mut script = at
+                    .map(|point| move_to(point) + "wait_ms(50);\n")
+                    .unwrap_or_default();
+                if self.relative_wheel && dx == 0 {
+                    // A zero relative move switches the macro to the boot
+                    // mouse, whose wheel takes all notches in one report.
+                    script.push_str(&format!(
+                        "mouse::move_by(0, 0);\nwait_ms(50);\nmouse::scroll(0, {dy});\n"
+                    ));
+                } else {
+                    let (step_x, step_y) = (dx.signum(), dy.signum());
+                    script.push_str(&format!(
+                        "for notch in 0..{notches} {{ mouse::scroll({step_x}, {step_y}); wait_ms(40); }}\n"
+                    ));
+                }
                 script
             }
         };
@@ -323,12 +422,13 @@ mod tests {
         let script = &scripts[0].source;
         assert_eq!(scripts[0].characters, 3000);
         assert!(script.starts_with("keyboard::set_tap_speed(20, 20);\nkeyboard::set_type_delay(5);\nkeyboard::set_layout(\"fr-FR\");\n"));
-        // 4096 is not a multiple of 2-byte characters' boundary issues: 2048 + 952.
+        // 4096 bytes hold 2048 two-byte characters; the rest goes in a second string.
         assert!(script.contains(&format!(
-            "\"{}\", \"{}\"",
+            "let texts = [\"{}\", \"{}\"];",
             "é".repeat(2048),
             "é".repeat(952)
         )));
+        assert!(script.ends_with("// checked\nkeyboard::type(texts);\n"));
 
         let long = TextTyping {
             text: "x".repeat(40_000),
@@ -337,7 +437,11 @@ mod tests {
         let scripts = long.scripts(&limits())?;
         assert!(scripts.len() >= 3);
         assert!(scripts.iter().all(|s| s.source.len() <= 16 * 1024));
-        let typed: usize = scripts.iter().map(|s| s.source.matches('x').count()).sum();
+        // Every x of the text, minus the one in each mention of `texts`.
+        let typed: usize = scripts
+            .iter()
+            .map(|s| s.source.matches('x').count() - s.source.matches("texts").count())
+            .sum();
         assert_eq!(typed, 40_000);
         assert_eq!(scripts.iter().map(|s| s.characters).sum::<u64>(), 40_000);
         let checks = long.validation_scripts(&limits())?;
@@ -345,8 +449,33 @@ mod tests {
         assert!(
             checks
                 .iter()
-                .all(|s| s.contains("keyboard::unsupported([") && !s.contains("keyboard::type("))
+                .all(|s| s.contains("keyboard::unsupported(texts)")
+                    && !s.contains("keyboard::type("))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tabs_are_key_presses_and_carriage_returns_fold_into_newlines() -> Result<()> {
+        let typing = TextTyping {
+            text: "a\tb\r\nc\rd\t".to_owned(),
+            layout: None,
+            delay_ms: 7,
+            tap_ms: 20,
+        };
+        let scripts = typing.scripts(&limits())?;
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].characters, 8); // a, tab, b, \n, c, \n, d, tab
+        assert!(scripts[0].source.ends_with(
+            "let texts = [\"a\", \"b\\nc\\nd\"];\n\
+             let unsupported = keyboard::unsupported(texts);\n\
+             if unsupported.len() > 0 { throw `cannot type ${unsupported} with this keyboard layout`; }\n\
+             // checked\n\
+             keyboard::type([texts[0]]);\n\
+             keyboard::tap([Key::TAB]); wait_ms(7);\n\
+             keyboard::type([texts[1]]);\n\
+             keyboard::tap([Key::TAB]); wait_ms(7);\n"
+        ));
         Ok(())
     }
 
@@ -361,7 +490,7 @@ mod tests {
         };
         assert_eq!(
             presses.script(&limits())?,
-            "keyboard::set_tap_speed(20, 20);\nfor _ in 0..2 {\nkeyboard::shortcut(\"ctrl+alt+delete\"); wait_ms(50);\nkeyboard::shortcut(\"\\\"\"); wait_ms(50);\n}\n"
+            "keyboard::set_tap_speed(20, 20);\nfor round in 0..2 {\nkeyboard::shortcut(\"ctrl+alt+delete\"); wait_ms(50);\nkeyboard::shortcut(\"\\\"\"); wait_ms(50);\n}\n"
         );
         assert!(
             KeyPresses {
@@ -409,6 +538,7 @@ mod tests {
             direction: None,
             amount: 3,
             drag_steps: 4,
+            relative_wheel: true,
         };
         assert_eq!(
             click.script(&g)?,
@@ -420,7 +550,27 @@ mod tests {
             direction: Some(ScrollDirection::Down),
             ..click.clone()
         };
-        assert_eq!(scroll.script(&g)?, "mouse::scroll(0, -3);\n");
+        assert_eq!(
+            scroll.script(&g)?,
+            "mouse::move_by(0, 0);\nwait_ms(50);\nmouse::scroll(0, -3);\n"
+        );
+        let pan = MouseGesture {
+            direction: Some(ScrollDirection::Left),
+            ..scroll.clone()
+        };
+        assert_eq!(
+            pan.script(&g)?,
+            "for notch in 0..3 { mouse::scroll(-1, 0); wait_ms(40); }\n"
+        );
+        let absolute = MouseGesture {
+            relative_wheel: false,
+            at: Some((0.0, 0.0)),
+            ..scroll.clone()
+        };
+        assert_eq!(
+            absolute.script(&g)?,
+            "mouse::move_to(0, 0);\nwait_ms(50);\nfor notch in 0..3 { mouse::scroll(0, -1); wait_ms(40); }\n"
+        );
         let drag = MouseGesture {
             action: MouseAction::Drag,
             to: Some((0.0, 0.0)),
@@ -440,6 +590,96 @@ mod tests {
             .script(&g)
             .is_err()
         );
+        Ok(())
+    }
+
+    /// An engine configured like the device's macro sandbox (same Rhai
+    /// version and features, strict variables, the same module names), so
+    /// generated scripts are checked by the parser that will run them.
+    fn device_engine() -> rhai::Engine {
+        let mut engine = rhai::Engine::new_raw();
+        rhai::packages::Package::register_into_engine(
+            &rhai::packages::CorePackage::new(),
+            &mut engine,
+        );
+        rhai::packages::Package::register_into_engine(
+            &rhai::packages::BasicArrayPackage::new(),
+            &mut engine,
+        );
+        engine.set_strict_variables(true);
+        engine.set_optimization_level(rhai::OptimizationLevel::None);
+        engine.set_max_string_size(4096);
+        engine.set_max_array_size(256);
+        let mut mouse = rhai::Module::new();
+        for name in ["LEFT", "RIGHT", "MIDDLE"] {
+            mouse.set_var(name, 1 as rhai::INT);
+        }
+        engine.register_static_module("Mouse", mouse.into());
+        engine.register_static_module("Key", rhai::Module::new().into());
+        engine.register_static_module("keyboard", rhai::Module::new().into());
+        engine.register_static_module("mouse", rhai::Module::new().into());
+        engine
+    }
+
+    #[test]
+    fn generated_scripts_compile_on_the_device_engine() -> Result<()> {
+        let engine = device_engine();
+        let compile = |script: &str| {
+            engine
+                .compile(script)
+                .map(|_| ())
+                .map_err(|e| Error::Other(format!("{e}\n{script}")))
+        };
+        let typing = TextTyping {
+            text: "plain \"quoted\" back\\slash\nline\ttab\r\n \u{1} é😀".repeat(200),
+            layout: Some("de-DE".to_owned()),
+            delay_ms: 5,
+            tap_ms: 20,
+        };
+        for script in typing.scripts(&limits())? {
+            compile(&script.source)?;
+        }
+        for script in typing.validation_scripts(&limits())? {
+            compile(&script)?;
+        }
+        let presses = KeyPresses {
+            keys: vec![
+                "ctrl+alt+delete".to_owned(),
+                "\"".to_owned(),
+                "\\".to_owned(),
+            ],
+            repeat: 3,
+            interval_ms: 50,
+            layout: Some("fr-FR".to_owned()),
+            tap_ms: 20,
+        };
+        compile(&presses.script(&limits())?)?;
+        let g = ScreenGeometry {
+            source_width: 1920,
+            source_height: 1080,
+            image_width: 1280,
+            image_height: 720,
+        };
+        for action in [
+            MouseAction::Move,
+            MouseAction::Click,
+            MouseAction::DoubleClick,
+            MouseAction::RightClick,
+            MouseAction::MiddleClick,
+            MouseAction::Drag,
+            MouseAction::Scroll,
+        ] {
+            let gesture = MouseGesture {
+                action,
+                at: Some((10.0, 20.0)),
+                to: Some((300.0, 400.0)),
+                direction: Some(ScrollDirection::Up),
+                amount: 5,
+                drag_steps: 10,
+                relative_wheel: action == MouseAction::Scroll,
+            };
+            compile(&gesture.script(&g)?)?;
+        }
         Ok(())
     }
 }

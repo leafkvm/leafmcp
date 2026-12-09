@@ -50,8 +50,9 @@ pub struct PressKeysArgs {
     pub repeat: Option<u32>,
     /// Pause after each combination, in milliseconds (default 50).
     pub interval_ms: Option<u32>,
-    /// Target keyboard layout for character keys, e.g. "de-DE"; defaults to
-    /// the device's keyboard_layout setting.
+    /// Target keyboard layout for character keys, e.g. "de-DE" (Windows),
+    /// "de-DE-linux" or "de-DE-mac"; defaults to the device's
+    /// keyboard_layout setting.
     pub layout: Option<String>,
     /// After the keys, wait this many milliseconds and return a screenshot.
     pub screenshot_after_ms: Option<u32>,
@@ -62,9 +63,10 @@ pub struct PressKeysArgs {
 pub struct TypeTextArgs {
     /// Text to type on the target. "\n" presses Enter, "\t" presses Tab.
     pub text: String,
-    /// Target keyboard layout such as "en-US" or "de-DE"; defaults to the
-    /// device's keyboard_layout setting. It must match the layout the
-    /// target operating system uses.
+    /// Target keyboard layout such as "en-US" or "de-DE" (Windows), or with
+    /// the target OS spelled out: "de-DE-win", "de-DE-linux", "de-DE-mac";
+    /// defaults to the device's keyboard_layout setting. It must match the
+    /// layout and operating system of the target.
     pub layout: Option<String>,
     /// Pause between characters in milliseconds; defaults to the server setting.
     pub delay_ms: Option<u32>,
@@ -138,6 +140,23 @@ pub struct RunMacroArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+pub enum MacroControlAction {
+    /// Pause the playing macro.
+    Pause,
+    /// Resume a paused macro.
+    Resume,
+    /// Stop the playing macro.
+    Cancel,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MacroControlArgs {
+    pub action: MacroControlAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MediaAction {
     /// Show the virtual drive state.
     Status,
@@ -149,6 +168,12 @@ pub enum MediaAction {
     Eject,
     /// Re-insert a medium the target ejected.
     Insert,
+    /// List recently mounted image URLs.
+    History,
+    /// Clear the list of recently mounted image URLs.
+    ClearHistory,
+    /// Measure which of several mirror URLs of one image answers fastest (urls).
+    ProbeMirrors,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -176,6 +201,9 @@ pub struct VirtualMediaArgs {
     /// for disk_rw).
     #[serde(default)]
     pub force: bool,
+    /// Candidate URLs for probe_mirrors (up to 16).
+    #[serde(default)]
+    pub urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -193,6 +221,17 @@ pub enum FilesAction {
     CancelDownload,
     /// Delete path.
     Delete,
+    /// Return the content of a text file at path (small files only).
+    Read,
+    /// Save the file at path to local_path; an interrupted download resumes
+    /// when called again.
+    Download,
+    /// Rename or move path to `to`.
+    Rename,
+    /// Create a blank disk image of size_mib at path: partitioned but not
+    /// formatted, for mounting as a writable USB drive (virtual_media
+    /// mount_file with mode disk_rw).
+    CreateDiskImage,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -201,11 +240,16 @@ pub struct FilesArgs {
     pub action: FilesAction,
     /// File store path, '/'-separated, relative to the store root.
     pub path: Option<String>,
-    /// Local file to upload (upload only).
+    /// File on the machine running leafmcp: the source of upload, the
+    /// destination of download.
     pub local_path: Option<String>,
+    /// New path (rename only).
+    pub to: Option<String>,
+    /// Image size in MiB (create_disk_image only; at least 2).
+    pub size_mib: Option<u64>,
     /// Source URL (fetch_url only).
     pub url: Option<String>,
-    /// Replace an existing file.
+    /// Replace an existing file (upload, fetch_url, download, rename).
     #[serde(default)]
     pub overwrite: bool,
     /// Delete directories with their contents.
@@ -266,4 +310,190 @@ pub struct DeviceShellArgs {
     pub args: Vec<String>,
     /// Kill the command after this many milliseconds (default 30000).
     pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAction {
+    /// Wired and Wi-Fi configuration and state, saved Wi-Fi networks.
+    Status,
+    /// Renew the DHCP lease of the wired interface.
+    RenewDhcp,
+    /// Scan for Wi-Fi networks and return them.
+    WifiScan,
+    /// Connect to the Wi-Fi network ssid: password for WPA-PSK, username
+    /// and password for WPA-EAP, neither for an open network.
+    WifiConnect,
+    /// Disconnect from ssid.
+    WifiDisconnect,
+    /// Forget the saved network ssid.
+    WifiForget,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkArgs {
+    pub action: NetworkAction,
+    pub ssid: Option<String>,
+    pub password: Option<String>,
+    pub username: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimezonesArgs {
+    /// Only zones whose name, alias or country code contains this text
+    /// (case-insensitive).
+    pub filter: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmwareAction {
+    /// Progress of a running update and the result of the last check.
+    Status,
+    /// Ask the update server for available firmware and return it.
+    Check,
+    /// Install update_id (from check) or the image at path in the file store.
+    Start,
+    /// Stop a running update.
+    Cancel,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FirmwareArgs {
+    pub action: FirmwareAction,
+    /// Check: include versions no newer than the running one and every channel.
+    #[serde(default)]
+    pub show_all: bool,
+    /// Start: an update id returned by check.
+    pub update_id: Option<String>,
+    /// Start: a firmware image in the file store.
+    pub path: Option<String>,
+    /// Start: write the image without switching to it on the next boot.
+    #[serde(default)]
+    pub no_switch_ab: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleAction {
+    /// Whether Tailscale is installed and enabled, its status and install progress.
+    Status,
+    /// Download and install Tailscale on the device (source or url).
+    Install,
+    /// Stop a running install.
+    CancelInstall,
+    /// Run `tailscale <args>` on the device and return its output.
+    Run,
+    /// Stop a command started by run (pid).
+    Terminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleSource {
+    /// The latest stable release from tailscale.com (default).
+    Official,
+    /// The latest stable release from the LeafKVM mirror.
+    LeafkvmCdn,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TailscaleArgs {
+    pub action: TailscaleAction,
+    /// Install: where to download the latest release from.
+    pub source: Option<TailscaleSource>,
+    /// Install: a custom package URL instead of source.
+    pub url: Option<String>,
+    /// Run: arguments after `tailscale`, e.g. ["up"] or ["status"].
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Terminate: the pid run returned.
+    pub pid: Option<u32>,
+    /// Run: return after this many milliseconds even if the command still
+    /// runs (default 15000); it keeps running and can be stopped with
+    /// terminate.
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RustdeskAction {
+    /// The RustDesk service state and number of connections.
+    Status,
+    /// Accept the pending incoming connection conn_id.
+    Approve,
+    /// Refuse the pending incoming connection conn_id.
+    Reject,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RustdeskArgs {
+    pub action: RustdeskAction,
+    pub conn_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessTier {
+    ReadOnly,
+    Control,
+    Full,
+}
+
+impl AccessTier {
+    /// The tier's name in the protocol.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::Control => "control",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetPasswordArgs {
+    /// The privilege tier whose password changes.
+    pub tier: AccessTier,
+    /// The new password; omit to remove the tier's password.
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetTlsCertificateArgs {
+    /// Certificate chain in PEM.
+    pub certificate: String,
+    /// Private key in PEM.
+    pub private_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SignNonceArgs {
+    /// 32 bytes, base64-encoded.
+    pub nonce_base64: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetVideoSocketArgs {
+    /// UNIX socket path on the device; omit to turn the raw video feed off.
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecideLoginArgs {
+    /// The pending login request.
+    pub request_id: u32,
+    pub approve: bool,
+    /// Tier granted on approval.
+    pub tier: Option<AccessTier>,
 }

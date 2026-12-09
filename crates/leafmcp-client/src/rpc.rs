@@ -118,6 +118,14 @@ impl RpcClient {
         }
     }
 
+    /// Field numbers of properties as they change from now on. Connects
+    /// first: the burst of every property that opens a connection is not
+    /// a change.
+    pub async fn changes(&self) -> Result<broadcast::Receiver<u32>> {
+        self.connection().await?;
+        Ok(self.property_changes.subscribe())
+    }
+
     /// A snapshot of the pushed properties.
     pub async fn cached_properties(&self) -> Result<BTreeMap<u32, proto::property::Prop>> {
         self.connection().await?;

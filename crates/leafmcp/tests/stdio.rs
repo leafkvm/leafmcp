@@ -8,6 +8,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use serde_json::{Value, json};
 
 struct Session {
+    /// The server instructions from `initialize`.
+    instructions: String,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -44,6 +46,7 @@ impl Session {
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         let mut session = Self {
+            instructions: String::new(),
             child,
             stdin,
             stdout,
@@ -58,11 +61,11 @@ impl Session {
             }),
         );
         assert_eq!(init["result"]["serverInfo"]["name"], "leafmcp", "{init}");
-        assert!(
-            init["result"]["instructions"]
-                .as_str()
-                .is_some_and(|s| s.contains("screenshot"))
-        );
+        session.instructions = init["result"]["instructions"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(session.instructions.contains("screenshot"));
         session.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         session
     }
@@ -111,39 +114,51 @@ fn tool_names(session: &mut Session) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn lists_tools_and_gates_admin_ones() {
-    let mut plain = Session::start(&[]);
-    let names = tool_names(&mut plain);
-    for expected in [
-        "screenshot",
-        "device_status",
-        "press_keys",
-        "type_text",
-        "mouse",
-        "run_macro",
-        "virtual_media",
-        "files",
-    ] {
-        assert!(
-            names.iter().any(|n| n == expected),
-            "{expected} missing from {names:?}"
-        );
-    }
-    for gated in ["set_property", "raw_request", "device_shell", "reboot_kvm"] {
-        assert!(
-            !names.iter().any(|n| n == gated),
-            "{gated} listed without its switch"
-        );
-    }
+const TARGET_TOOLS: &[&str] = &[
+    "screenshot",
+    "device_status",
+    "press_keys",
+    "type_text",
+    "mouse",
+    "run_macro",
+    "macro_control",
+    "virtual_media",
+    "wake_on_lan",
+    "reconnect_usb",
+    "calibrate_mouse",
+];
 
-    let mut admin = Session::start(&["--allow-admin", "--allow-device-shell"]);
-    let names = tool_names(&mut admin);
-    for gated in ["set_property", "raw_request", "device_shell", "reboot_kvm"] {
-        assert!(
-            names.iter().any(|n| n == gated),
-            "{gated} missing with its switch"
-        );
+#[test]
+fn tool_groups_decide_what_is_listed() {
+    let mut plain = Session::start(&[]);
+    let mut names = tool_names(&mut plain);
+    names.sort();
+    let mut target = TARGET_TOOLS
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect::<Vec<_>>();
+    target.sort();
+    assert_eq!(names, target, "the default is the target group alone");
+    assert!(plain.instructions.contains("- target (exposed)"));
+    assert!(plain.instructions.contains("- dangerous (NOT exposed)"));
+    assert!(plain.instructions.contains("--tools"));
+
+    let mut files = Session::start(&["--tools", "target,files"]);
+    let names = tool_names(&mut files);
+    assert!(names.iter().any(|n| n == "files"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "device_shell"), "{names:?}");
+    assert!(files.instructions.contains("- files (exposed)"));
+
+    let mut all = Session::start(&["--tools", "all"]);
+    let names = tool_names(&mut all);
+    assert_eq!(names.len(), 30, "{names:?}");
+    for expected in [
+        "factory_reset",
+        "network",
+        "firmware_update",
+        "device_shell",
+    ] {
+        assert!(names.iter().any(|n| n == expected), "{expected} missing");
     }
 }
 
@@ -170,9 +185,17 @@ fn unreachable_device_is_a_tool_error_and_bad_arguments_are_rejected() {
     let unknown = session.request("tools/call", json!({"name": "nope", "arguments": {}}));
     assert!(unknown.get("error").is_some(), "{unknown}");
 
-    let gated = session.request(
+    // A tool of a group that is not exposed fails without reaching the
+    // device and says how to get it.
+    let hidden = session.request(
         "tools/call",
         json!({"name": "device_shell", "arguments": {"command": "/bin/true"}}),
     );
-    assert_eq!(gated["result"]["isError"], true, "{gated}");
+    assert_eq!(hidden["result"]["isError"], true, "{hidden}");
+    assert!(
+        hidden["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("dangerous") && t.contains("--tools")),
+        "{hidden}"
+    );
 }

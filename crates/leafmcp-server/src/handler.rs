@@ -17,7 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{ToolCall, ToolSpec};
-use crate::{LeafMcp, ProgressSink, prompts};
+use crate::{LeafMcp, ProgressSink};
 
 const SCREENSHOT_URI: &str = "leafkvm://screenshot";
 const STATUS_URI: &str = "leafkvm://status";
@@ -150,6 +150,7 @@ impl LeafMcpServer {
                 )
                 .await
         } else if let Some(name) = uri.strip_prefix(PROPERTY_URI_PREFIX) {
+            // `call` refuses get_property unless its group is exposed.
             let call = ToolCall::GetProperty(leafmcp_types::GetPropertyArgs {
                 name: Some(name.to_owned()),
             });
@@ -159,15 +160,15 @@ impl LeafMcpServer {
         } else {
             return Err(Error::InvalidArgument(format!("unknown resource {uri}")));
         };
-        if text.is_error {
-            return Err(Error::Other(format!("reading {uri} failed")));
-        }
         let body = text
             .content
             .iter()
             .filter_map(|block| block.as_text().map(|t| t.text.clone()))
             .collect::<Vec<_>>()
             .join("\n");
+        if text.is_error {
+            return Err(Error::Other(format!("reading {uri} failed: {body}")));
+        }
         Ok(ResourceContents::TextResourceContents {
             uri: uri.to_owned(),
             mime_type: Some("application/json".to_owned()),
@@ -187,7 +188,7 @@ impl ServerHandler for LeafMcpServer {
                 .build(),
         )
         .with_server_info(Implementation::new("leafmcp", env!("CARGO_PKG_VERSION")))
-        .with_instructions(prompts::INSTRUCTIONS)
+        .with_instructions(ToolSpec::instructions(&self.core.args))
     }
 
     async fn list_tools(
@@ -211,14 +212,18 @@ impl ServerHandler for LeafMcpServer {
     ) -> Result<CallToolResponse, McpError> {
         let call = ToolCall::parse(&request.name, request.arguments)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        let progress = match context.meta.get_progress_token() {
-            Some(token) => ProgressSink::Mcp {
-                peer: context.peer.clone(),
-                token,
-            },
-            None => ProgressSink::Silent,
+        let (progress, forwarder) = match context.meta.get_progress_token() {
+            Some(token) => {
+                let (sink, forwarder) = ProgressSink::mcp(context.peer.clone(), token);
+                (sink, Some(forwarder))
+            }
+            None => (ProgressSink::Silent, None),
         };
         let output = self.core.call(call, &context.ct, &progress).await;
+        drop(progress);
+        if let Some(forwarder) = forwarder {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), forwarder).await;
+        }
         let result = if output.is_error {
             CallToolResult::error(output.content)
         } else {
@@ -240,8 +245,13 @@ impl ServerHandler for LeafMcpServer {
                 .with_description("Summary of the device and the target (device_status)")
                 .with_mime_type("application/json"),
         ];
+        // Property resources are get_property in another form.
+        let properties = ToolSpec::catalog()
+            .iter()
+            .any(|spec| spec.name == "get_property" && spec.enabled(&self.core.args));
         resources.extend(
             (1..=u32::from(u8::MAX))
+                .filter(|_| properties)
                 .filter_map(Prop::name_of)
                 .map(|name| {
                     Resource::new(format!("{PROPERTY_URI_PREFIX}{name}"), name)

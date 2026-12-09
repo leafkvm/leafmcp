@@ -13,18 +13,6 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::{ToolCall, ToolSpec};
 use crate::{LeafMcp, ProgressSink, ToolOutput};
 
-/// Requests a model must never send through raw_request: they manage
-/// accounts, keys and the device's identity rather than the target.
-const RAW_REQUEST_REFUSED: &[&str] = &[
-    "factory_reset",
-    "set_auth_password",
-    "manual_auth_decision",
-    "sign_nonce",
-    "logout",
-    "set_tls_certificate",
-    "set_video_socket",
-];
-
 /// Properties `device_status` shows, in this order.
 const STATUS_PROPERTIES: &[&str] = &[
     "device_info",
@@ -68,10 +56,10 @@ struct UploadReport {
 }
 
 #[derive(Serialize)]
-struct Done {
-    ok: bool,
+pub(crate) struct Done {
+    pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
+    pub detail: Option<String>,
 }
 
 impl LeafMcp {
@@ -83,20 +71,34 @@ impl LeafMcp {
         progress: &ProgressSink,
     ) -> ToolOutput {
         let name = call.name();
-        let enabled = ToolSpec::catalog()
-            .iter()
-            .any(|spec| spec.name == name && spec.enabled(&self.args));
-        let result = if !enabled {
-            Err(Error::InvalidArgument(format!(
-                "{name} is disabled; start leafmcp with --allow-admin or --allow-device-shell"
-            )))
-        } else {
-            self.dispatch(call, cancel, progress).await
+        let hidden = ToolSpec::catalog()
+            .into_iter()
+            .find(|spec| spec.name == name && !spec.enabled(&self.args));
+        let result = match hidden {
+            Some(spec) => {
+                let group = spec.group.name();
+                Err(Error::InvalidArgument(format!(
+                    "{name} is not exposed by this leafmcp: it belongs to the {group} tool \
+                     group, which leafmcp must be restarted with (--tools ...,{group})"
+                )))
+            }
+            None => self.dispatch(call, cancel, progress).await,
         };
         result.unwrap_or_else(|e| {
             tracing::info!(tool = name, "failed: {e}");
+            let mut message = e.to_string();
+            // The device's tier refusals read "requires full access, this
+            // token is control"; other refusals have other reasons.
+            if matches!(&e, Error::Device { code, detail, .. }
+                if code == "ERROR_CODE_PERMISSION_DENIED" && detail.starts_with("requires "))
+            {
+                message.push_str(
+                    " (the device refused this for the access token's tier; the user can log \
+                     in again with a higher tier: leafmcp login)",
+                );
+            }
             ToolOutput {
-                content: vec![ContentBlock::text(e.to_string())],
+                content: vec![ContentBlock::text(message)],
                 is_error: true,
             }
         })
@@ -156,8 +158,119 @@ impl LeafMcp {
                     .await?;
                 self.after(outcome, args.screenshot_after_ms).await
             }
+            ToolCall::MacroControl(args) => {
+                let req = match args.action {
+                    MacroControlAction::Pause => Req::PauseMacro(proto::PauseMacroRequest {}),
+                    MacroControlAction::Resume => Req::ResumeMacro(proto::ResumeMacroRequest {}),
+                    MacroControlAction::Cancel => Req::CancelMacro(proto::CancelMacroRequest {}),
+                };
+                self.rpc.request(req).await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: None,
+                })
+            }
+            ToolCall::CalibrateMouse(_) => {
+                let reply = self
+                    .rpc
+                    .request(Req::CalibrateResolution(
+                        proto::CalibrateResolutionRequest {},
+                    ))
+                    .await?;
+                match reply {
+                    Some(Resp::CalibrateResolution(area)) => Self::json(&area),
+                    _ => Err(Error::Other("device returned no calibration".to_owned())),
+                }
+            }
             ToolCall::VirtualMedia(args) => self.virtual_media(args).await,
             ToolCall::Files(args) => self.files(args, progress).await,
+            ToolCall::Network(args) => self.network(args).await,
+            ToolCall::Timezones(args) => self.timezones(args).await,
+            ToolCall::FirmwareUpdate(args) => self.firmware_update(args).await,
+            ToolCall::Tailscale(args) => self.tailscale(args).await,
+            ToolCall::Rustdesk(args) => self.rustdesk(args).await,
+            ToolCall::DeviceGuiScreenshot(_) => self.device_gui_screenshot().await,
+            ToolCall::FactoryReset(_) => {
+                self.rpc
+                    .request(Req::FactoryReset(proto::FactoryResetRequest {}))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: Some(
+                        "the device is resetting to factory settings; this token no longer works"
+                            .to_owned(),
+                    ),
+                })
+            }
+            ToolCall::SetPassword(args) => {
+                self.rpc
+                    .request(Req::SetAuthPassword(proto::SetAuthPasswordRequest {
+                        tier: args.tier.name().to_owned(),
+                        password: args.password,
+                    }))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: None,
+                })
+            }
+            ToolCall::SetTlsCertificate(args) => {
+                self.rpc
+                    .request(Req::SetTlsCertificate(proto::SetTlsCertificateRequest {
+                        certificate: args.certificate,
+                        private_key: args.private_key,
+                    }))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: Some(
+                        "stored; leafmcp pins the old certificate, so run `leafmcp login` once \
+                         the device serves the new one"
+                            .to_owned(),
+                    ),
+                })
+            }
+            ToolCall::Logout(_) => {
+                self.rpc
+                    .request(Req::Logout(proto::LogoutRequest {}))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: Some(
+                        "the access token is revoked; leafmcp needs `leafmcp login` again"
+                            .to_owned(),
+                    ),
+                })
+            }
+            ToolCall::SignNonce(args) => self.sign_nonce(args).await,
+            ToolCall::SetVideoSocket(args) => {
+                self.rpc
+                    .request(Req::SetVideoSocket(proto::SetVideoSocketRequest {
+                        path: args.path,
+                    }))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: None,
+                })
+            }
+            ToolCall::DecideLogin(args) => {
+                self.rpc
+                    .request(Req::ManualAuthDecision(proto::ManualAuthDecisionRequest {
+                        request_id: args.request_id,
+                        approve: args.approve,
+                        tier: args
+                            .tier
+                            .map(AccessTier::name)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    }))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: None,
+                })
+            }
             ToolCall::WakeOnLan(args) => self.wake_on_lan(args).await,
             ToolCall::ReconnectUsb(_) => {
                 self.rpc
@@ -202,7 +315,7 @@ impl LeafMcp {
         }
     }
 
-    fn json<T: Serialize>(value: &T) -> Result<ToolOutput> {
+    pub(crate) fn json<T: Serialize>(value: &T) -> Result<ToolOutput> {
         let text = serde_json::to_string_pretty(value)
             .map_err(|e| Error::Other(format!("encoding the result: {e}")))?;
         Ok(ToolOutput {
@@ -212,7 +325,7 @@ impl LeafMcp {
     }
 
     /// A property as ProtoJSON, e.g. `{"jiggler": {...}}` reduced to the inner value.
-    fn property_json(prop: Prop) -> Result<serde_json::Value> {
+    pub(crate) fn property_json(prop: Prop) -> Result<serde_json::Value> {
         let value = serde_json::to_value(proto::Property { prop: Some(prop) })
             .map_err(|e| Error::Other(format!("encoding a property: {e}")))?;
         Ok(match value {
@@ -236,7 +349,8 @@ impl LeafMcp {
                 properties.insert((*name).to_owned(), Self::property_json(prop.clone())?);
             }
         }
-        // "" and the legacy "en_US" both mean en-US on the device.
+        // "" and the legacy "en_US" both mean en-US on the device, and an id
+        // without an OS suffix means Windows.
         let keyboard_layout = Prop::number_of("keyboard_layout")
             .and_then(|number| cached.get(&number))
             .and_then(|prop| match prop {
@@ -245,6 +359,14 @@ impl LeafMcp {
             })
             .filter(|layout| !layout.is_empty() && layout != "en_US")
             .unwrap_or_else(|| "en-US".to_owned());
+        let keyboard_layout = if ["-win", "-linux", "-mac"]
+            .iter()
+            .any(|suffix| keyboard_layout.ends_with(suffix))
+        {
+            keyboard_layout
+        } else {
+            format!("{keyboard_layout}-win")
+        };
         Self::json(&StatusReport {
             device: self.access.address.origin.clone(),
             token_tier: self.access.tier.clone(),
@@ -362,11 +484,22 @@ impl LeafMcp {
         let mut last = None;
         for script in scripts {
             let offset = done;
+            // Tabs split a macro into several keyboard::type calls, each
+            // counting from zero; a count going back marks the next call.
+            let (mut base, mut last_current, mut last_total) = (0u64, 0u64, 0u64);
             let outcome = self
                 .play(
                     self.input_run(script.source, true, None),
                     cancel,
-                    |current, _| progress.report(offset + u64::from(current), total, "typing"),
+                    |current, call_total| {
+                        let (current, call_total) = (u64::from(current), u64::from(call_total));
+                        if current < last_current || (last_total != 0 && call_total != last_total) {
+                            base += last_total;
+                        }
+                        last_current = current;
+                        last_total = call_total;
+                        progress.report((offset + base + current).min(total), total, "typing");
+                    },
                 )
                 .await?;
             done += script.characters;
@@ -381,9 +514,11 @@ impl LeafMcp {
     }
 
     async fn mouse(&self, args: MouseArgs, cancel: &CancellationToken) -> Result<ToolOutput> {
-        if let Ok(Prop::UsbConfig(usb)) = self.rpc.property("usb_config").await
-            && !usb.absolute_mouse
-        {
+        let usb = match self.rpc.property("usb_config").await? {
+            Prop::UsbConfig(usb) => usb,
+            _ => return Err(Error::Other("unexpected usb_config value".to_owned())),
+        };
+        if !usb.absolute_mouse {
             return Err(Error::InvalidArgument(
                 "the device's absolute mouse is disabled (usb_config.absolute_mouse)".to_owned(),
             ));
@@ -405,6 +540,7 @@ impl LeafMcp {
             direction: args.direction,
             amount: args.amount.unwrap_or(3),
             drag_steps: 10,
+            relative_wheel: usb.relative_mouse,
         }
         .script(&geometry)?;
         let outcome = self
@@ -438,6 +574,14 @@ impl LeafMcp {
                 force: args.force,
             })),
             MediaAction::Insert => Some(Req::InsertMedia(proto::InsertMediaRequest {})),
+            MediaAction::History => {
+                let history = self.rpc.property("http_media_history").await?;
+                return Self::json(&Self::property_json(history)?);
+            }
+            MediaAction::ClearHistory => Some(Req::ClearHttpMediaHistory(
+                proto::ClearHttpMediaHistoryRequest {},
+            )),
+            MediaAction::ProbeMirrors => return self.probe_mirrors(args.urls).await,
         };
         if let Some(req) = req {
             self.rpc.request(req).await.map_err(|e| match e {
@@ -528,6 +672,50 @@ impl LeafMcp {
                 Self::json(&Done {
                     ok: true,
                     detail: None,
+                })
+            }
+            FilesAction::Read => Self::json(&self.read_text(&path()?).await?),
+            FilesAction::Download => {
+                let local = args.local_path.clone().ok_or_else(|| {
+                    Error::InvalidArgument("download needs local_path".to_owned())
+                })?;
+                let report = self
+                    .download(&path()?, &local, args.overwrite, progress)
+                    .await?;
+                Self::json(&report)
+            }
+            FilesAction::Rename => {
+                let to = args
+                    .to
+                    .clone()
+                    .ok_or_else(|| Error::InvalidArgument("rename needs to".to_owned()))?;
+                self.rpc
+                    .request(Req::RenameFile(proto::RenameFileRequest {
+                        from: path()?,
+                        to,
+                        overwrite: args.overwrite,
+                    }))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: None,
+                })
+            }
+            FilesAction::CreateDiskImage => {
+                let size_mib = args.size_mib.ok_or_else(|| {
+                    Error::InvalidArgument("create_disk_image needs size_mib".to_owned())
+                })?;
+                self.rpc
+                    .request(Req::CreateDiskImage(proto::CreateDiskImageRequest {
+                        path: path()?,
+                        size: size_mib.saturating_mul(1024 * 1024),
+                    }))
+                    .await?;
+                Self::json(&Done {
+                    ok: true,
+                    detail: Some(format!(
+                        "{size_mib} MiB image created; the target has to format it before use"
+                    )),
                 })
             }
         }
@@ -652,14 +840,6 @@ impl LeafMcp {
             ));
         };
         object.remove("id");
-        if let Some(refused) = object
-            .keys()
-            .find(|key| RAW_REQUEST_REFUSED.contains(&key.as_str()))
-        {
-            return Err(Error::InvalidArgument(format!(
-                "{refused} is not available through raw_request"
-            )));
-        }
         let request: proto::Request = serde_json::from_value(serde_json::Value::Object(object))
             .map_err(|e| Error::InvalidArgument(format!("not a leafkvm.Request: {e}")))?;
         let req = request
